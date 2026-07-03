@@ -13,10 +13,13 @@ import { jest } from '@jest/globals';
 import {
   setupTestKeys,
   createTestOAuthClient,
+  createConfidentialTestOAuthClient,
   createTestOAuthUser,
   createTestRefreshToken,
   createTestAuthorizationCode,
+  createTestConsent,
   cleanupOAuthData,
+  generatePKCEPair,
 } from './setup.js';
 
 // Set up keys before imports
@@ -82,7 +85,6 @@ describe('Refresh Token', () => {
           grant_type: 'refresh_token',
           refresh_token: tokenResult.plainToken,
           client_id: testClient.clientId,
-          client_secret: testClient.clientSecret,
         })
         .expect(200);
       
@@ -105,7 +107,6 @@ describe('Refresh Token', () => {
           grant_type: 'refresh_token',
           refresh_token: tokenResult.plainToken,
           client_id: testClient.clientId,
-          client_secret: testClient.clientSecret,
         })
         .expect(200);
       
@@ -129,7 +130,6 @@ describe('Refresh Token', () => {
           grant_type: 'refresh_token',
           refresh_token: tokenResult.plainToken,
           client_id: testClient.clientId,
-          client_secret: testClient.clientSecret,
         })
         .expect(200);
       
@@ -152,7 +152,6 @@ describe('Refresh Token', () => {
           grant_type: 'refresh_token',
           refresh_token: tokenResult.plainToken,
           client_id: testClient.clientId,
-          client_secret: testClient.clientSecret,
         })
         .expect(400);
       
@@ -167,7 +166,6 @@ describe('Refresh Token', () => {
           grant_type: 'refresh_token',
           refresh_token: 'invalid_token_that_doesnt_exist',
           client_id: testClient.clientId,
-          client_secret: testClient.clientSecret,
         })
         .expect(400);
       
@@ -190,7 +188,6 @@ describe('Refresh Token', () => {
           grant_type: 'refresh_token',
           refresh_token: tokenResult.plainToken,
           client_id: otherClient.clientId,
-          client_secret: otherClient.clientSecret,
         })
         .expect(400);
       
@@ -216,7 +213,6 @@ describe('Refresh Token', () => {
           grant_type: 'refresh_token',
           refresh_token: tokenResult.plainToken,
           client_id: testClient.clientId,
-          client_secret: testClient.clientSecret,
         })
         .expect(200);
       
@@ -239,7 +235,6 @@ describe('Refresh Token', () => {
           grant_type: 'refresh_token',
           refresh_token: tokenResult.plainToken,
           client_id: testClient.clientId,
-          client_secret: testClient.clientSecret,
         })
         .expect(200);
       
@@ -251,7 +246,6 @@ describe('Refresh Token', () => {
           grant_type: 'refresh_token',
           refresh_token: tokenResult.plainToken,
           client_id: testClient.clientId,
-          client_secret: testClient.clientSecret,
         })
         .expect(400);
       
@@ -271,30 +265,23 @@ describe('Refresh Token', () => {
           grant_type: 'refresh_token',
           refresh_token: tokenResult.plainToken,
           client_id: testClient.clientId,
-          client_secret: testClient.clientSecret,
         })
         .expect(200);
       
       // Find new token in database
-      const newTokenHash = crypto
-        .createHash('sha256')
-        .update(res.body.refresh_token)
-        .digest('hex');
-      
-      const newToken = await RefreshToken.findOne({ tokenHash: newTokenHash });
-      
-      // Should have same family ID
+      const newToken = await RefreshToken.findOne({ token_id: res.body.refresh_token });
+
       expect(newToken).toBeDefined();
-      expect(newToken.familyId).toBe(tokenResult.familyId);
+      expect(newToken.family_id).toBe(tokenResult.familyId);
     });
-    
+
     it('should increment generation on rotation', async () => {
       const tokenResult = await createTestRefreshToken(
         testClient.client,
         testUser,
-        { generation: 1 }
+        { rotation_count: 1 }
       );
-      
+
       const res = await request(app)
         .post('/oauth/token')
         .type('form')
@@ -302,18 +289,12 @@ describe('Refresh Token', () => {
           grant_type: 'refresh_token',
           refresh_token: tokenResult.plainToken,
           client_id: testClient.clientId,
-          client_secret: testClient.clientSecret,
         })
         .expect(200);
-      
-      const newTokenHash = crypto
-        .createHash('sha256')
-        .update(res.body.refresh_token)
-        .digest('hex');
-      
-      const newToken = await RefreshToken.findOne({ tokenHash: newTokenHash });
-      
-      expect(newToken.generation).toBe(2);
+
+      const newToken = await RefreshToken.findOne({ token_id: res.body.refresh_token });
+
+      expect(newToken.rotation_count).toBe(2);
     });
   });
   
@@ -336,7 +317,6 @@ describe('Refresh Token', () => {
           grant_type: 'refresh_token',
           refresh_token: tokenResult.plainToken,
           client_id: testClient.clientId,
-          client_secret: testClient.clientSecret,
         })
         .expect(200);
       
@@ -350,7 +330,6 @@ describe('Refresh Token', () => {
           grant_type: 'refresh_token',
           refresh_token: tokenResult.plainToken,
           client_id: testClient.clientId,
-          client_secret: testClient.clientSecret,
         })
         .expect(400);
       
@@ -362,7 +341,6 @@ describe('Refresh Token', () => {
           grant_type: 'refresh_token',
           refresh_token: newRefreshToken,
           client_id: testClient.clientId,
-          client_secret: testClient.clientSecret,
         })
         .expect(400);
       
@@ -383,7 +361,6 @@ describe('Refresh Token', () => {
           grant_type: 'refresh_token',
           refresh_token: tokenResult.plainToken,
           client_id: testClient.clientId,
-          client_secret: testClient.clientSecret,
         })
         .expect(200);
       
@@ -395,7 +372,6 @@ describe('Refresh Token', () => {
           grant_type: 'refresh_token',
           refresh_token: tokenResult.plainToken,
           client_id: testClient.clientId,
-          client_secret: testClient.clientSecret,
         })
         .expect(400);
       
@@ -429,7 +405,6 @@ describe('Refresh Token', () => {
           grant_type: 'refresh_token',
           refresh_token: tokenResult.plainToken,
           client_id: testClient.clientId,
-          client_secret: testClient.clientSecret,
         })
         .expect(400);
       
@@ -462,22 +437,23 @@ describe('Refresh Token', () => {
     });
     
     it('should reject wrong client_secret', async () => {
+      const confidential = await createConfidentialTestOAuthClient();
       const tokenResult = await createTestRefreshToken(
-        testClient.client,
+        confidential.client,
         testUser
       );
-      
+
       const res = await request(app)
         .post('/oauth/token')
         .type('form')
         .send({
           grant_type: 'refresh_token',
           refresh_token: tokenResult.plainToken,
-          client_id: testClient.clientId,
+          client_id: confidential.clientId,
           client_secret: 'wrong_secret',
         })
         .expect(401);
-      
+
       expect(res.body.error).toBe('invalid_client');
     });
   });
@@ -501,7 +477,6 @@ describe('Refresh Token', () => {
           grant_type: 'refresh_token',
           refresh_token: tokenResult.plainToken,
           client_id: testClient.clientId,
-          client_secret: testClient.clientSecret,
           scope: 'openid profile', // Less than original
         })
         .expect(200);
@@ -525,7 +500,6 @@ describe('Refresh Token', () => {
           grant_type: 'refresh_token',
           refresh_token: tokenResult.plainToken,
           client_id: testClient.clientId,
-          client_secret: testClient.clientSecret,
           scope: 'openid profile email', // More than original
         })
         .expect(400);

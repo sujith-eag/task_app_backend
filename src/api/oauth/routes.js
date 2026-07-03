@@ -53,6 +53,7 @@ import {
   deleteClientById,
   rotateSecret,
   listPendingClients,
+  listAllClients,
   approveClientById,
   rejectClientById,
   suspendClientById,
@@ -68,9 +69,10 @@ import {
   validateRevokeRequest,
   validateIntrospectRequest,
   validateConsentApproval,
+  validateConsentDenial,
   validateClientRegistration
 } from './validators/index.js';
-import { rateLimit } from './middleware/index.js';
+import { rateLimit, tryAuthenticate } from './middleware/index.js';
 
 // Import auth middleware (from existing auth system)
 import { protect } from '../_common/middleware/auth.middleware.js';
@@ -119,7 +121,7 @@ router.get('/.well-known/jwks.json', getJWKS);
  */
 router.get(
   '/oauth/authorize',
-  protect,
+  tryAuthenticate,
   validateAuthorizeRequest,
   authorize
 );
@@ -152,6 +154,7 @@ router.post(
 router.post(
   '/oauth/authorize/deny',
   protect,
+  validateConsentDenial,
   denyConsent
 );
 
@@ -323,6 +326,15 @@ router.get(
   '/oauth/admin/clients/stats',
   protect, hasRole(['admin']),
   getOAuthStats
+);
+
+/**
+ * List all clients (admin)
+ */
+router.get(
+  '/oauth/admin/clients',
+  protect, hasRole(['admin']),
+  listAllClients
 );
 
 /**

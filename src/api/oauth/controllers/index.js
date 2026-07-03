@@ -25,6 +25,7 @@ export {
   remove as deleteClientById,
   rotateSecret,
   listPending as listPendingClients,
+  listAll as listAllClients,
   approve as approveClientById,
   reject as rejectClientById,
   suspend as suspendClientById,

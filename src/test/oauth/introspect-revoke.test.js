@@ -12,6 +12,7 @@ import { jest } from '@jest/globals';
 import {
   setupTestKeys,
   createTestOAuthClient,
+  createConfidentialTestOAuthClient,
   createTestOAuthUser,
   createTestRefreshToken,
   generateTestAccessToken,
@@ -86,7 +87,6 @@ describe('Introspection & Revocation', () => {
           .send({
             token: accessToken,
             client_id: testClient.clientId,
-            client_secret: testClient.clientSecret,
           })
           .expect(200);
         
@@ -106,7 +106,6 @@ describe('Introspection & Revocation', () => {
           .send({
             token: accessToken,
             client_id: testClient.clientId,
-            client_secret: testClient.clientSecret,
           })
           .expect(200);
         
@@ -126,7 +125,6 @@ describe('Introspection & Revocation', () => {
           .send({
             token: 'invalid_token_string',
             client_id: testClient.clientId,
-            client_secret: testClient.clientSecret,
           })
           .expect(200);
         
@@ -142,7 +140,6 @@ describe('Introspection & Revocation', () => {
           .send({
             token: 'eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.expired.signature',
             client_id: testClient.clientId,
-            client_secret: testClient.clientSecret,
           })
           .expect(200);
         
@@ -168,7 +165,6 @@ describe('Introspection & Revocation', () => {
             token: tokenResult.plainToken,
             token_type_hint: 'refresh_token',
             client_id: testClient.clientId,
-            client_secret: testClient.clientSecret,
           })
           .expect(200);
         
@@ -190,7 +186,6 @@ describe('Introspection & Revocation', () => {
             token: tokenResult.plainToken,
             token_type_hint: 'refresh_token',
             client_id: testClient.clientId,
-            client_secret: testClient.clientSecret,
           })
           .expect(200);
         
@@ -211,7 +206,6 @@ describe('Introspection & Revocation', () => {
             token: tokenResult.plainToken,
             token_type_hint: 'refresh_token',
             client_id: testClient.clientId,
-            client_secret: testClient.clientSecret,
           })
           .expect(200);
         
@@ -244,22 +238,23 @@ describe('Introspection & Revocation', () => {
       });
       
       it('should reject invalid client credentials', async () => {
+        const confidential = await createConfidentialTestOAuthClient();
         const accessToken = await generateTestAccessToken(
-          testClient.client,
+          confidential.client,
           testUser,
           ['openid']
         );
-        
+
         const res = await request(app)
           .post('/oauth/introspect')
           .type('form')
           .send({
             token: accessToken,
-            client_id: testClient.clientId,
+            client_id: confidential.clientId,
             client_secret: 'wrong_secret',
           })
           .expect(401);
-        
+
         expect(res.body).toHaveProperty('error', 'invalid_client');
       });
       
@@ -306,7 +301,6 @@ describe('Introspection & Revocation', () => {
             token: accessToken,
             token_type_hint: 'access_token',
             client_id: testClient.clientId,
-            client_secret: testClient.clientSecret,
           })
           .expect(200);
         
@@ -326,7 +320,6 @@ describe('Introspection & Revocation', () => {
             token: tokenResult.plainToken,
             token_type_hint: 'refresh_token',
             client_id: testClient.clientId,
-            client_secret: testClient.clientSecret,
           })
           .expect(200);
         
@@ -346,7 +339,6 @@ describe('Introspection & Revocation', () => {
           .send({
             token: accessToken,
             client_id: testClient.clientId,
-            client_secret: testClient.clientSecret,
           })
           .expect(200);
         
@@ -379,19 +371,15 @@ describe('Introspection & Revocation', () => {
             token: tokenResult.plainToken,
             token_type_hint: 'refresh_token',
             client_id: testClient.clientId,
-            client_secret: testClient.clientSecret,
           })
           .expect(200);
         
         // Verify token is revoked in database
         const token = await RefreshToken.findOne({
-          tokenHash: crypto
-            .createHash('sha256')
-            .update(tokenResult.plainToken)
-            .digest('hex'),
+          token_id: tokenResult.plainToken,
         });
-        
-        expect(token.isRevoked).toBe(true);
+
+        expect(token.is_revoked).toBe(true);
       });
       
       it('should return 200 for already revoked token', async () => {
@@ -409,7 +397,6 @@ describe('Introspection & Revocation', () => {
             token: tokenResult.plainToken,
             token_type_hint: 'refresh_token',
             client_id: testClient.clientId,
-            client_secret: testClient.clientSecret,
           })
           .expect(200);
       });
@@ -424,7 +411,6 @@ describe('Introspection & Revocation', () => {
             token: 'nonexistent_token',
             token_type_hint: 'refresh_token',
             client_id: testClient.clientId,
-            client_secret: testClient.clientSecret,
           })
           .expect(200);
       });
@@ -451,17 +437,16 @@ describe('Introspection & Revocation', () => {
             token: tokenResult.plainToken,
             token_type_hint: 'refresh_token',
             client_id: testClient.clientId,
-            client_secret: testClient.clientSecret,
           })
           .expect(200);
         
         // Both tokens in family should be revoked
         const tokens = await RefreshToken.find({
-          familyId: tokenResult.familyId,
+          family_id: tokenResult.familyId,
         });
-        
+
         tokens.forEach((token) => {
-          expect(token.isRevoked).toBe(true);
+          expect(token.is_revoked).toBe(true);
         });
       });
     });
@@ -487,7 +472,6 @@ describe('Introspection & Revocation', () => {
             token: accessToken,
             token_type_hint: 'access_token',
             client_id: testClient.clientId,
-            client_secret: testClient.clientSecret,
           })
           .expect(200);
       });
@@ -532,7 +516,6 @@ describe('Introspection & Revocation', () => {
           .send({
             token: tokenResult.plainToken,
             client_id: otherClient.clientId,
-            client_secret: otherClient.clientSecret,
           })
           .expect(400);
         
@@ -557,7 +540,6 @@ describe('Introspection & Revocation', () => {
           .send({
             token: tokenResult.plainToken,
             client_id: testClient.clientId,
-            client_secret: testClient.clientSecret,
           })
           .expect(200);
         
@@ -572,7 +554,6 @@ describe('Introspection & Revocation', () => {
           .send({
             // Missing token
             client_id: testClient.clientId,
-            client_secret: testClient.clientSecret,
           })
           .expect(400);
         

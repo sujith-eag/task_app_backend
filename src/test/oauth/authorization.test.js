@@ -126,7 +126,7 @@ describe('Authorization Endpoint', () => {
         })
         .expect(400);
       
-      expect(res.body.error).toBe('unsupported_response_type');
+      expect(res.body.error).toBe('invalid_request');
     });
     
     it('should reject request without PKCE code_challenge', async () => {
@@ -179,7 +179,7 @@ describe('Authorization Endpoint', () => {
         })
         .expect(400);
       
-      expect(res.body.error).toBe('invalid_redirect_uri');
+      expect(res.body.error).toBe('invalid_request');
     });
     
     it('should reject request without openid scope', async () => {
@@ -197,7 +197,7 @@ describe('Authorization Endpoint', () => {
         })
         .expect(400);
       
-      expect(res.body.error).toBe('invalid_scope');
+      expect(res.body.error).toBe('invalid_request');
     });
   });
   
@@ -221,13 +221,13 @@ describe('Authorization Endpoint', () => {
         })
         .expect(400);
       
-      expect(res.body.error).toBe('invalid_client');
+      expect(res.body.error).toBe('invalid_request');
     });
     
     it('should reject pending (non-approved) client', async () => {
       const pendingClient = await createPendingOAuthClient();
       const app = createTestApp(testUser);
-      
+
       const res = await request(app)
         .get('/oauth/authorize')
         .query({
@@ -239,31 +239,31 @@ describe('Authorization Endpoint', () => {
           code_challenge_method: 'S256',
         })
         .expect(400);
-      
-      expect(res.body.error).toBe('invalid_client');
+
+      expect(res.body.error).toBe('invalid_request');
     });
-    
+
     it('should reject scope not allowed for client', async () => {
-      // Create client with limited scopes
       const limitedClient = await createTestOAuthClient({
-        allowedScopes: ['openid'], // No profile or email
+        allowed_scopes: ['openid'],
       });
-      
+
       const app = createTestApp(testUser);
-      
+
       const res = await request(app)
         .get('/oauth/authorize')
         .query({
           response_type: 'code',
           client_id: limitedClient.clientId,
           redirect_uri: limitedClient.client.redirect_uris[0],
-          scope: 'openid profile', // profile not allowed
+          scope: 'openid profile',
           code_challenge: pkce.codeChallenge,
           code_challenge_method: 'S256',
         })
-        .expect(400);
-      
-      expect(res.body.error).toBe('invalid_scope');
+        .expect(302);
+
+      const location = new URL(res.headers.location);
+      expect(location.searchParams.get('error')).toBe('invalid_scope');
     });
   });
   
@@ -313,8 +313,9 @@ describe('Authorization Endpoint', () => {
           code_challenge_method: 'S256',
         });
       
-      // Should either return consent info or redirect to consent page
-      expect([200, 302]).toContain(res.status);
+      // Should redirect to frontend consent page
+      expect(res.status).toBe(302);
+      expect(res.headers.location).toContain('/oauth/authorize');
       
       if (res.status === 200) {
         // API response with consent details
@@ -327,7 +328,7 @@ describe('Authorization Endpoint', () => {
     it('should skip consent if user already approved same scopes', async () => {
       // Create existing consent
       await createTestConsent(testClient.client, testUser, {
-        grantedScopes: ['openid', 'profile'],
+        granted_scopes: ['openid', 'profile'],
       });
       
       const app = createTestApp(testUser);
@@ -353,7 +354,7 @@ describe('Authorization Endpoint', () => {
     it('should require consent if requesting new scopes', async () => {
       // Existing consent for limited scopes
       await createTestConsent(testClient.client, testUser, {
-        grantedScopes: ['openid'],
+        granted_scopes: ['openid'],
       });
       
       const app = createTestApp(testUser);
@@ -370,10 +371,9 @@ describe('Authorization Endpoint', () => {
           code_challenge_method: 'S256',
         });
       
-      // Should show consent for new scope
-      if (res.status === 200) {
-        expect(res.body.requiresConsent).toBe(true);
-      }
+      // Should show consent for new scope (redirect to frontend)
+      expect(res.status).toBe(302);
+      expect(res.headers.location).toContain('/oauth/authorize');
     });
   });
   
@@ -413,9 +413,9 @@ describe('Authorization Endpoint', () => {
       // Verify code is stored in database
       const storedCode = await AuthorizationCode.findOne({ code });
       expect(storedCode).toBeDefined();
-      expect(storedCode.clientId).toBe(testClient.clientId);
-      expect(storedCode.userId.toString()).toBe(testUser._id.toString());
-      expect(storedCode.codeChallenge).toBe(pkce.codeChallenge);
+      expect(storedCode.client_id).toBe(testClient.clientId);
+      expect(storedCode.user_id.toString()).toBe(testUser._id.toString());
+      expect(storedCode.code_challenge).toBe(pkce.codeChallenge);
     });
     
     it('should include state in redirect', async () => {
@@ -483,11 +483,11 @@ describe('Authorization Endpoint', () => {
           redirect_uri: testClient.client.redirect_uris[0],
           state: 'teststate',
         })
-        .expect(302);
-      
-      const redirectUrl = new URL(res.headers.location);
-      expect(redirectUrl.searchParams.get('error')).toBe('access_denied');
-      expect(redirectUrl.searchParams.get('state')).toBe('teststate');
+        .expect(200);
+
+      expect(res.body.error).toBe('access_denied');
+      expect(res.body.state).toBe('teststate');
+      expect(res.body.redirect_uri).toBe(testClient.client.redirect_uris[0]);
     });
   });
   
@@ -511,7 +511,7 @@ describe('Authorization Endpoint', () => {
         })
         .expect(400);
       
-      expect(res.body.error).toBe('invalid_redirect_uri');
+      expect(res.body.error).toBe('invalid_request');
     });
     
     it('should validate redirect_uri exactly (no partial match)', async () => {
@@ -530,7 +530,7 @@ describe('Authorization Endpoint', () => {
         })
         .expect(400);
       
-      expect(res.body.error).toBe('invalid_redirect_uri');
+      expect(res.body.error).toBe('invalid_request');
     });
     
     it('should generate unique codes for each request', async () => {

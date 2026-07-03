@@ -1,11 +1,10 @@
 /**
  * OAuth Client Service
- * 
+ *
  * Manages OAuth client registration, validation, and lifecycle.
  * Supports admin approval workflow for student project clients.
- * 
+ *
  * @module services/oauth/clientService
- * @see /docs/oidc-idp-transformation/08-FINALIZED-IMPLEMENTATION-PLAN.md
  */
 
 import OAuthClient from '../../../models/oauthClientModel.js';
@@ -15,143 +14,144 @@ import {
 } from '../../../utils/oauthCrypto.js';
 
 // ============================================================================
+// Response Formatting
+// ============================================================================
+
+/**
+ * Format a client document for API responses
+ * @param {Object} client - Mongoose client document
+ * @returns {Object} API-safe client object
+ */
+export function formatClientForApi(client) {
+  const owner = client.requested_by;
+
+  return {
+    _id: client._id,
+    client_id: client.client_id,
+    name: client.client_name,
+    description: client.description ?? null,
+    status: client.status,
+    redirect_uris: client.redirect_uris,
+    requested_scopes: client.requested_scopes,
+    allowed_scopes: client.allowed_scopes,
+    client_type: client.client_type,
+    logo_uri: client.logo_uri ?? null,
+    homepage_url: client.homepage_url ?? null,
+    owner: owner && typeof owner === 'object'
+      ? { _id: owner._id, name: owner.name, email: owner.email }
+      : owner,
+    created_at: client.createdAt,
+    reviewed_at: client.reviewed_at ?? null,
+    rejection_reason: client.rejection_reason ?? null,
+  };
+}
+
+// ============================================================================
 // Client Registration
 // ============================================================================
 
 /**
  * Register a new OAuth client application
- * Client starts in PENDING status, requires admin approval
- * 
- * @param {Object} params - Client registration parameters
- * @param {string} params.name - Application name
- * @param {string} params.description - Application description
- * @param {string[]} params.redirectUris - Allowed redirect URIs
- * @param {string[]} params.scopes - Requested scopes
- * @param {string} params.applicationType - 'web' or 'native'
- * @param {boolean} params.isFirstParty - Whether this is a first-party app
- * @param {string} params.ownerId - User ID of the owner
- * @param {string} params.ownerEmail - Email of the owner
- * @param {Object} params.metadata - Additional metadata
- * @returns {Promise<Object>} { client, clientId, clientSecret }
+ * Public clients use PKCE only (no client secret at token endpoint).
  */
 export async function registerClient({
   name,
   description,
   redirectUris,
   scopes = ['openid', 'profile', 'email'],
-  applicationType = 'web',
   isFirstParty = false,
   ownerId,
-  ownerEmail,
   metadata = {}
 }) {
-  // Generate credentials
   const clientId = generateClientId();
-  const clientSecret = generateClientSecret();
-  
-  // Create client
+
   const client = await OAuthClient.create({
     client_id: clientId,
-    client_secret: clientSecret,
     client_name: name,
     description,
     redirect_uris: redirectUris,
-    scopes,
-    application_type: applicationType,
-    is_first_party: isFirstParty,
+    requested_scopes: scopes,
+    allowed_scopes: isFirstParty ? scopes : [],
+    client_type: 'public',
     requested_by: ownerId,
-    owner: {
-      user_id: ownerId,
-      email: ownerEmail
-    },
-    metadata,
-    // First-party apps are auto-approved
+    logo_uri: metadata.logo_uri,
+    homepage_url: metadata.homepage_url,
     status: isFirstParty ? 'approved' : 'pending',
-    approved_at: isFirstParty ? new Date() : undefined
+    reviewed_at: isFirstParty ? new Date() : undefined,
+    reviewed_by: isFirstParty ? ownerId : undefined,
   });
-  
-  return {
-    client,
-    clientId,
-    // Only return secret once at registration
-    clientSecret
-  };
+
+  return { client, clientId, clientSecret: null };
 }
 
 /**
- * Validate client credentials
- * 
- * @param {string} clientId - Client ID
- * @param {string} clientSecret - Client secret (optional for public clients)
- * @returns {Promise<Object>} { isValid, client, error }
+ * Validate client credentials at the token endpoint
  */
-export async function validateClient(clientId, clientSecret = null) {
-  const client = await OAuthClient.findActiveClient(clientId);
-  
+export async function validateClient(clientId, clientSecret) {
+  const client = await OAuthClient.findActiveClient(clientId)
+    .select('+client_secret_hash');
+
   if (!client) {
     return { isValid: false, error: 'Client not found or inactive' };
   }
-  
-  // Verify secret if provided (confidential clients)
-  if (clientSecret !== null) {
-    const isSecretValid = await client.verifySecret(clientSecret);
-    if (!isSecretValid) {
-      // Track failed attempt
-      await OAuthClient.updateOne(
-        { client_id: clientId },
-        { $inc: { 'rate_limit.failed_auth_attempts': 1 } }
-      );
-      return { isValid: false, error: 'Invalid client secret' };
-    }
+
+  // Public clients authenticate with client_id + PKCE only
+  if (client.client_type === 'public') {
+    return { isValid: true, client };
   }
-  
+
+  if (!clientSecret) {
+    return { isValid: false, error: 'Client authentication required' };
+  }
+
+  const isSecretValid = await client.verifySecret(clientSecret);
+  if (!isSecretValid) {
+    return { isValid: false, error: 'Invalid client secret' };
+  }
+
   return { isValid: true, client };
 }
 
 /**
  * Validate redirect URI for a client
- * 
- * @param {string} clientId - Client ID
- * @param {string} redirectUri - Redirect URI to validate
- * @returns {Promise<Object>} { isValid, client, error }
  */
 export async function validateRedirectUri(clientId, redirectUri) {
   const client = await OAuthClient.findActiveClient(clientId);
-  
+
   if (!client) {
     return { isValid: false, error: 'Client not found or inactive' };
   }
-  
+
   if (!client.isValidRedirectUri(redirectUri)) {
     return { isValid: false, error: 'Invalid redirect URI', client };
   }
-  
+
   return { isValid: true, client };
 }
 
 /**
- * Validate requested scopes for a client
- * 
- * @param {Object} client - Client document
- * @param {string[]} requestedScopes - Requested scopes
- * @returns {Object} { isValid, grantedScopes, deniedScopes }
+ * Validate requested scopes against client allowed_scopes
  */
 export function validateScopes(client, requestedScopes) {
+  const effectiveAllowed = client.allowed_scopes?.length
+    ? client.allowed_scopes
+    : client.requested_scopes;
+
   const grantedScopes = [];
   const deniedScopes = [];
-  
+
   for (const scope of requestedScopes) {
-    if (client.hasScope(scope)) {
+    if (effectiveAllowed.includes(scope)) {
       grantedScopes.push(scope);
     } else {
       deniedScopes.push(scope);
     }
   }
-  
+
   return {
     isValid: deniedScopes.length === 0,
     grantedScopes,
-    deniedScopes
+    deniedScopes,
   };
 }
 
@@ -159,136 +159,104 @@ export function validateScopes(client, requestedScopes) {
 // Client Lifecycle Management
 // ============================================================================
 
-/**
- * Approve a pending client (admin action)
- * 
- * @param {string} clientId - Client ID
- * @param {string} adminId - Admin user ID
- * @param {string} notes - Approval notes
- * @returns {Promise<Object>} { success, client, error }
- */
-export async function approveClient(clientId, adminId, notes = '') {
+export async function approveClient(clientId, adminId, { notes = '', allowedScopes = null } = {}) {
   const client = await OAuthClient.findOne({ client_id: clientId });
-  
+
   if (!client) {
     return { success: false, error: 'Client not found' };
   }
-  
+
   if (client.status !== 'pending') {
     return { success: false, error: `Cannot approve client with status: ${client.status}` };
   }
-  
+
+  const scopes = allowedScopes?.length
+    ? allowedScopes
+    : (client.requested_scopes?.length
+      ? client.requested_scopes
+      : ['openid', 'profile', 'email']);
+
+  client.allowed_scopes = scopes;
   client.status = 'approved';
-  client.approved_at = new Date();
-  client.approved_by = adminId;
-  client.review_notes = notes;
-  
+  client.reviewed_by = adminId;
+  client.reviewed_at = new Date();
+
   await client.save();
-  
+
   return { success: true, client };
 }
 
-/**
- * Reject a pending client (admin action)
- * 
- * @param {string} clientId - Client ID
- * @param {string} adminId - Admin user ID
- * @param {string} reason - Rejection reason
- * @returns {Promise<Object>} { success, client, error }
- */
 export async function rejectClient(clientId, adminId, reason = '') {
   const client = await OAuthClient.findOne({ client_id: clientId });
-  
+
   if (!client) {
     return { success: false, error: 'Client not found' };
   }
-  
+
   if (client.status !== 'pending') {
     return { success: false, error: `Cannot reject client with status: ${client.status}` };
   }
-  
+
   client.status = 'rejected';
-  client.approved_by = adminId;
-  client.review_notes = reason;
-  
+  client.reviewed_by = adminId;
+  client.reviewed_at = new Date();
+  client.rejection_reason = reason;
+
   await client.save();
-  
+
   return { success: true, client };
 }
 
-/**
- * Suspend an approved client (admin action)
- * 
- * @param {string} clientId - Client ID
- * @param {string} adminId - Admin user ID
- * @param {string} reason - Suspension reason
- * @returns {Promise<Object>} { success, client, error }
- */
 export async function suspendClient(clientId, adminId, reason = '') {
   const client = await OAuthClient.findOne({ client_id: clientId });
-  
+
   if (!client) {
     return { success: false, error: 'Client not found' };
   }
-  
+
   if (client.status !== 'approved') {
     return { success: false, error: `Cannot suspend client with status: ${client.status}` };
   }
-  
+
   client.status = 'suspended';
-  client.review_notes = reason;
-  
+  client.rejection_reason = reason;
+
   await client.save();
-  
+
   return { success: true, client };
 }
 
-/**
- * Reactivate a suspended client (admin action)
- * 
- * @param {string} clientId - Client ID
- * @param {string} adminId - Admin user ID
- * @returns {Promise<Object>} { success, client, error }
- */
 export async function reactivateClient(clientId, adminId) {
   const client = await OAuthClient.findOne({ client_id: clientId });
-  
+
   if (!client) {
     return { success: false, error: 'Client not found' };
   }
-  
+
   if (client.status !== 'suspended') {
     return { success: false, error: `Cannot reactivate client with status: ${client.status}` };
   }
-  
+
   client.status = 'approved';
   await client.save();
-  
+
   return { success: true, client };
 }
 
-/**
- * Rotate client secret
- * 
- * @param {string} clientId - Client ID
- * @param {string} requesterId - User requesting rotation
- * @returns {Promise<Object>} { success, newSecret, error }
- */
 export async function rotateClientSecret(clientId, requesterId) {
   const client = await OAuthClient.findOne({ client_id: clientId });
-  
+
   if (!client) {
     return { success: false, error: 'Client not found' };
   }
-  
-  // Verify requester is owner or admin
-  if (client.owner.user_id?.toString() !== requesterId) {
+
+  if (client.requested_by?.toString() !== requesterId.toString()) {
     return { success: false, error: 'Not authorized to rotate secret' };
   }
-  
+
   const newSecret = generateClientSecret();
   await client.setSecret(newSecret);
-  
+
   return { success: true, newSecret };
 }
 
@@ -296,176 +264,181 @@ export async function rotateClientSecret(clientId, requesterId) {
 // Client Queries
 // ============================================================================
 
-/**
- * Get client by ID (public info only)
- * 
- * @param {string} clientId - Client ID
- * @returns {Promise<Object|null>} Public client info
- */
 export async function getClientPublicInfo(clientId) {
   const client = await OAuthClient.findActiveClient(clientId);
-  
+
   if (!client) {
     return null;
   }
-  
+
   return {
     client_id: client.client_id,
-    name: client.name,
+    name: client.client_name,
     description: client.description,
     logo_uri: client.logo_uri,
-    scopes: client.scopes,
-    is_first_party: client.is_first_party
+    scopes: client.allowed_scopes,
   };
 }
 
-/**
- * Get client for owner (includes sensitive info)
- * 
- * @param {string} clientId - Client ID
- * @param {string} ownerId - Owner user ID
- * @returns {Promise<Object|null>} Client info (without secret)
- */
 export async function getClientForOwner(clientId, ownerId) {
   const client = await OAuthClient.findOne({
     client_id: clientId,
-    'owner.user_id': ownerId
+    requested_by: ownerId,
   });
-  
+
   if (!client) {
     return null;
   }
-  
-  // Return without secret
-  const clientObj = client.toObject();
-  delete clientObj.client_secret;
-  
-  return clientObj;
+
+  return formatClientForApi(client);
 }
 
-/**
- * List pending clients (admin view)
- * 
- * @returns {Promise<Array>} Pending clients
- */
-export async function listPendingClients() {
-  return OAuthClient.findPendingClients();
+export async function getClientById(clientId) {
+  const client = await OAuthClient.findOne({ client_id: clientId });
+  return client ? formatClientForApi(client) : null;
 }
 
-/**
- * List clients by owner
- * 
- * @param {string} ownerId - Owner user ID
- * @returns {Promise<Array>} Owner's clients
- */
+export async function listPendingClients({ page = 1, limit = 20 } = {}) {
+  const skip = (page - 1) * limit;
+
+  const [clients, total] = await Promise.all([
+    OAuthClient.find({ status: 'pending' })
+      .populate('requested_by', 'name email')
+      .sort({ createdAt: 1 })
+      .skip(skip)
+      .limit(limit),
+    OAuthClient.countDocuments({ status: 'pending' }),
+  ]);
+
+  return {
+    clients: clients.map(formatClientForApi),
+    pagination: {
+      page,
+      limit,
+      total,
+      pages: Math.ceil(total / limit) || 1,
+    },
+  };
+}
+
+export async function listAllClients({
+  page = 1,
+  limit = 20,
+  status,
+  search = '',
+} = {}) {
+  const skip = (page - 1) * limit;
+  const query = {};
+
+  if (status && status !== 'all') {
+    query.status = status;
+  }
+
+  if (search) {
+    query.$or = [
+      { client_name: { $regex: search, $options: 'i' } },
+      { client_id: { $regex: search, $options: 'i' } },
+      { description: { $regex: search, $options: 'i' } },
+    ];
+  }
+
+  const [clients, total] = await Promise.all([
+    OAuthClient.find(query)
+      .populate('requested_by', 'name email')
+      .sort({ createdAt: -1 })
+      .skip(skip)
+      .limit(limit),
+    OAuthClient.countDocuments(query),
+  ]);
+
+  return {
+    clients: clients.map(formatClientForApi),
+    pagination: {
+      page,
+      limit,
+      total,
+      pages: Math.ceil(total / limit) || 1,
+    },
+  };
+}
+
 export async function listOwnerClients(ownerId) {
-  return OAuthClient.find({ 'owner.user_id': ownerId })
-    .select('-client_secret')
-    .sort({ created_at: -1 });
+  const clients = await OAuthClient.find({ requested_by: ownerId })
+    .sort({ createdAt: -1 });
+
+  return clients.map(formatClientForApi);
 }
 
-/**
- * Update client metadata
- * 
- * @param {string} clientId - Client ID
- * @param {string} ownerId - Owner user ID (for authorization)
- * @param {Object} updates - Fields to update
- * @returns {Promise<Object>} { success, client, error }
- */
 export async function updateClient(clientId, ownerId, updates) {
   const client = await OAuthClient.findOne({
     client_id: clientId,
-    'owner.user_id': ownerId
+    requested_by: ownerId,
   });
-  
+
   if (!client) {
     return { success: false, error: 'Client not found or not authorized' };
   }
-  
-  // Only allow updating certain fields
-  const allowedUpdates = [
-    'name',
-    'description',
-    'redirect_uris',
-    'logo_uri',
-    'metadata'
-  ];
-  
-  for (const key of allowedUpdates) {
-    if (updates[key] !== undefined) {
-      client[key] = updates[key];
-    }
-  }
-  
+
+  if (updates.name !== undefined) client.client_name = updates.name;
+  if (updates.description !== undefined) client.description = updates.description;
+  if (updates.redirect_uris !== undefined) client.redirect_uris = updates.redirect_uris;
+  if (updates.logo_uri !== undefined) client.logo_uri = updates.logo_uri;
+  if (updates.homepage_url !== undefined) client.homepage_url = updates.homepage_url;
+
   await client.save();
-  
-  return { success: true, client };
+
+  return { success: true, client: formatClientForApi(client) };
 }
 
-/**
- * Delete a client
- * 
- * @param {string} clientId - Client ID
- * @param {string} requesterId - Requester user ID
- * @param {boolean} isAdmin - Whether requester is admin
- * @returns {Promise<Object>} { success, error }
- */
 export async function deleteClient(clientId, requesterId, isAdmin = false) {
   const query = { client_id: clientId };
-  
-  // Non-admins can only delete their own clients
+
   if (!isAdmin) {
-    query['owner.user_id'] = requesterId;
+    query.requested_by = requesterId;
   }
-  
+
   const client = await OAuthClient.findOne(query);
-  
+
   if (!client) {
     return { success: false, error: 'Client not found or not authorized' };
   }
-  
+
+  if (!isAdmin && client.status === 'approved') {
+    return { success: false, error: 'Approved clients can only be deleted by an admin' };
+  }
+
   await client.deleteOne();
-  
+
   return { success: true };
 }
 
-// ============================================================================
-// Admin Statistics
-// ============================================================================
-
-/**
- * Get OAuth statistics for admin dashboard
- * 
- * @returns {Promise<Object>} OAuth statistics
- */
 export async function getOAuthStats() {
   const [
     totalClients,
     pendingClients,
-    activeClients,
-    suspendedClients
+    approvedClients,
+    suspendedClients,
+    rejectedClients,
   ] = await Promise.all([
     OAuthClient.countDocuments(),
     OAuthClient.countDocuments({ status: 'pending' }),
-    OAuthClient.countDocuments({ status: 'active' }),
-    OAuthClient.countDocuments({ status: 'suspended' })
+    OAuthClient.countDocuments({ status: 'approved' }),
+    OAuthClient.countDocuments({ status: 'suspended' }),
+    OAuthClient.countDocuments({ status: 'rejected' }),
   ]);
-  
+
   return {
     totalClients,
     pendingClients,
-    activeClients,
+    activeClients: approvedClients,
     suspendedClients,
-    rejectedClients: totalClients - pendingClients - activeClients - suspendedClients,
-    lastUpdated: new Date().toISOString()
+    rejectedClients,
+    lastUpdated: new Date().toISOString(),
   };
 }
 
-// ============================================================================
-// Export
-// ============================================================================
-
 export default {
+  formatClientForApi,
   registerClient,
   validateClient,
   validateRedirectUri,
@@ -477,9 +450,11 @@ export default {
   rotateClientSecret,
   getClientPublicInfo,
   getClientForOwner,
+  getClientById,
   listPendingClients,
+  listAllClients,
   listOwnerClients,
   updateClient,
   deleteClient,
-  getOAuthStats
+  getOAuthStats,
 };

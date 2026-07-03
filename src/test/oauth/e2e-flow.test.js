@@ -16,6 +16,9 @@ import { jest } from '@jest/globals';
 import {
   setupTestKeys,
   createTestOAuthUser,
+  createTestOAuthClient,
+  createTestConsent,
+  createTestRefreshToken,
   generatePKCEPair,
   cleanupOAuthData,
 } from './setup.js';
@@ -88,9 +91,9 @@ const createFullApp = (authUser = null) => {
   
   // Client Management
   app.post('/oauth/clients', validateClientRegistration, clientController.register);
-  app.get('/oauth/clients', clientController.list);
-  app.get('/oauth/clients/:id', clientController.getById);
-  app.post('/oauth/clients/:id/approve', clientController.approve);
+  app.get('/oauth/clients', clientController.listOwn);
+  app.get('/oauth/clients/:clientId', clientController.getOne);
+  app.post('/oauth/admin/clients/:clientId/approve', clientController.approve);
   
   return app;
 };
@@ -144,28 +147,22 @@ describe('OAuth 2.1 End-to-End Flow', () => {
         .expect(201);
       
       const clientId = registerRes.body.client_id;
-      const clientSecret = registerRes.body.client_secret;
-      
+
       expect(registerRes.body.status).toBe('pending');
-      
-      // Get client DB ID for approval
-      const pendingClient = await OAuthClient.findOne({ clientId });
-      
-      // ═══════════════════════════════════════════════════════════════════
-      // Step 2: Admin Approval
-      // ═══════════════════════════════════════════════════════════════════
-      
+
+      const pendingClient = await OAuthClient.findOne({ client_id: clientId });
+
       const adminApp = createFullApp(admin);
-      
+
       await request(adminApp)
-        .post(`/oauth/clients/${pendingClient._id}/approve`)
+        .post(`/oauth/admin/clients/${clientId}/approve`)
         .send({
-          allowedScopes: ['openid', 'profile', 'email'],
+          allowed_scopes: ['openid', 'profile', 'email', 'offline_access'],
         })
         .expect(200);
       
       // Verify client is approved
-      const approvedClient = await OAuthClient.findById(pendingClient._id);
+      const approvedClient = await OAuthClient.findOne({ client_id: clientId });
       expect(approvedClient.status).toBe('approved');
       
       // ═══════════════════════════════════════════════════════════════════
@@ -200,7 +197,7 @@ describe('OAuth 2.1 End-to-End Flow', () => {
           response_type: 'code',
           client_id: clientId,
           redirect_uri: 'http://localhost:8080/callback',
-          scope: 'openid profile email',
+          scope: 'openid profile email offline_access',
           state,
           nonce,
           code_challenge: pkce.codeChallenge,
@@ -213,9 +210,10 @@ describe('OAuth 2.1 End-to-End Flow', () => {
       
       // Grant consent directly in database (simulating user action)
       await UserConsent.create({
-        userId: student._id,
-        clientId,
-        grantedScopes: ['openid', 'profile', 'email'],
+        user_id: student._id,
+        client_id: clientId,
+        granted_scopes: ['openid', 'profile', 'email', 'offline_access'],
+        is_active: true,
       });
       
       // Retry authorization - should now redirect with code
@@ -225,7 +223,7 @@ describe('OAuth 2.1 End-to-End Flow', () => {
           response_type: 'code',
           client_id: clientId,
           redirect_uri: 'http://localhost:8080/callback',
-          scope: 'openid profile email',
+          scope: 'openid profile email offline_access',
           state,
           nonce,
           code_challenge: pkce.codeChallenge,
@@ -253,7 +251,6 @@ describe('OAuth 2.1 End-to-End Flow', () => {
           code: authorizationCode,
           redirect_uri: 'http://localhost:8080/callback',
           client_id: clientId,
-          client_secret: clientSecret,
           code_verifier: pkce.codeVerifier,
         })
         .expect(200);
@@ -301,7 +298,6 @@ describe('OAuth 2.1 End-to-End Flow', () => {
         .send({
           token: accessToken,
           client_id: clientId,
-          client_secret: clientSecret,
         })
         .expect(200);
       
@@ -319,7 +315,6 @@ describe('OAuth 2.1 End-to-End Flow', () => {
           grant_type: 'refresh_token',
           refresh_token: refreshToken,
           client_id: clientId,
-          client_secret: clientSecret,
         })
         .expect(200);
       
@@ -338,7 +333,6 @@ describe('OAuth 2.1 End-to-End Flow', () => {
           grant_type: 'refresh_token',
           refresh_token: refreshToken, // Old token
           client_id: clientId,
-          client_secret: clientSecret,
         })
         .expect(400);
       
@@ -354,7 +348,6 @@ describe('OAuth 2.1 End-to-End Flow', () => {
         .send({
           token: newRefreshToken,
           client_id: clientId,
-          client_secret: clientSecret,
         })
         .expect(200);
       
@@ -366,7 +359,6 @@ describe('OAuth 2.1 End-to-End Flow', () => {
           token: newRefreshToken,
           token_type_hint: 'refresh_token',
           client_id: clientId,
-          client_secret: clientSecret,
         })
         .expect(200);
       
@@ -381,192 +373,131 @@ describe('OAuth 2.1 End-to-End Flow', () => {
   describe('Security Attack Prevention', () => {
     it('should prevent authorization code replay attack', async () => {
       const app = createFullApp(student);
-      
-      // Create approved client
-      const client = await OAuthClient.create({
-        clientId: 'attack_test_client',
-        clientSecretHash: crypto.createHash('sha256').update('secret123').digest('hex'),
-        name: 'Attack Test',
-        redirect_uris: ['http://localhost:8080/callback'],
-        allowedScopes: ['openid'],
-        status: 'approved',
-        createdBy: student._id,
+      const clientResult = await createTestOAuthClient({ status: 'approved' });
+
+      await createTestConsent(clientResult.client, student, {
+        granted_scopes: ['openid'],
       });
-      
-      // Create consent
-      await UserConsent.create({
-        userId: student._id,
-        clientId: 'attack_test_client',
-        grantedScopes: ['openid'],
-      });
-      
+
       const pkce = generatePKCEPair();
-      
-      // Get authorization code
+
       const authRes = await request(app)
         .get('/oauth/authorize')
         .query({
           response_type: 'code',
-          client_id: 'attack_test_client',
-          redirect_uri: 'http://localhost:8080/callback',
+          client_id: clientResult.clientId,
+          redirect_uri: clientResult.client.redirect_uris[0],
           scope: 'openid',
           state: 'test',
           code_challenge: pkce.codeChallenge,
           code_challenge_method: 'S256',
         })
         .expect(302);
-      
+
       const code = new URL(authRes.headers.location).searchParams.get('code');
-      
-      // First use - success
+
       await request(app)
         .post('/oauth/token')
         .type('form')
         .send({
           grant_type: 'authorization_code',
           code,
-          redirect_uri: 'http://localhost:8080/callback',
-          client_id: 'attack_test_client',
-          client_secret: 'secret123',
+          redirect_uri: clientResult.client.redirect_uris[0],
+          client_id: clientResult.clientId,
           code_verifier: pkce.codeVerifier,
         })
         .expect(200);
-      
-      // Replay attack - should fail
+
       const replayRes = await request(app)
         .post('/oauth/token')
         .type('form')
         .send({
           grant_type: 'authorization_code',
           code,
-          redirect_uri: 'http://localhost:8080/callback',
-          client_id: 'attack_test_client',
-          client_secret: 'secret123',
+          redirect_uri: clientResult.client.redirect_uris[0],
+          client_id: clientResult.clientId,
           code_verifier: pkce.codeVerifier,
         })
         .expect(400);
-      
+
       expect(replayRes.body.error).toBe('invalid_grant');
     });
-    
+
     it('should detect refresh token reuse attack', async () => {
-      // Create client and initial tokens
-      const client = await OAuthClient.create({
-        clientId: 'reuse_test_client',
-        clientSecretHash: crypto.createHash('sha256').update('secret123').digest('hex'),
-        name: 'Reuse Test',
-        redirect_uris: ['http://localhost:8080/callback'],
-        allowedScopes: ['openid'],
-        status: 'approved',
-        createdBy: student._id,
-      });
-      
-      const plainToken = crypto.randomBytes(32).toString('hex');
-      const familyId = crypto.randomBytes(16).toString('hex');
-      
-      await RefreshToken.create({
-        tokenHash: crypto.createHash('sha256').update(plainToken).digest('hex'),
-        familyId,
-        clientId: 'reuse_test_client',
-        userId: student._id,
-        scope: 'openid',
-        expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
-        generation: 1,
-      });
-      
+      const clientResult = await createTestOAuthClient({ status: 'approved' });
+      const tokenResult = await createTestRefreshToken(clientResult.client, student);
       const app = createFullApp(student);
-      
-      // Legitimate use - get new token
+
       const res1 = await request(app)
         .post('/oauth/token')
         .type('form')
         .send({
           grant_type: 'refresh_token',
-          refresh_token: plainToken,
-          client_id: 'reuse_test_client',
-          client_secret: 'secret123',
+          refresh_token: tokenResult.plainToken,
+          client_id: clientResult.clientId,
         })
         .expect(200);
-      
+
       const newToken = res1.body.refresh_token;
-      
-      // Attacker tries to use old token (reuse)
+
       await request(app)
         .post('/oauth/token')
         .type('form')
         .send({
           grant_type: 'refresh_token',
-          refresh_token: plainToken, // Old token
-          client_id: 'reuse_test_client',
-          client_secret: 'secret123',
+          refresh_token: tokenResult.plainToken,
+          client_id: clientResult.clientId,
         })
         .expect(400);
-      
-      // Now even the legitimate new token should be revoked (entire family)
+
       const res3 = await request(app)
         .post('/oauth/token')
         .type('form')
         .send({
           grant_type: 'refresh_token',
           refresh_token: newToken,
-          client_id: 'reuse_test_client',
-          client_secret: 'secret123',
+          client_id: clientResult.clientId,
         })
         .expect(400);
-      
+
       expect(res3.body.error).toBe('invalid_grant');
     });
-    
+
     it('should prevent PKCE bypass attempt', async () => {
-      const client = await OAuthClient.create({
-        clientId: 'pkce_bypass_client',
-        clientSecretHash: crypto.createHash('sha256').update('secret123').digest('hex'),
-        name: 'PKCE Bypass Test',
-        redirect_uris: ['http://localhost:8080/callback'],
-        allowedScopes: ['openid'],
-        status: 'approved',
-        createdBy: student._id,
+      const clientResult = await createTestOAuthClient({ status: 'approved' });
+      await createTestConsent(clientResult.client, student, {
+        granted_scopes: ['openid'],
       });
-      
-      await UserConsent.create({
-        userId: student._id,
-        clientId: 'pkce_bypass_client',
-        grantedScopes: ['openid'],
-      });
-      
+
       const app = createFullApp(student);
       const pkce = generatePKCEPair();
-      
-      // Get code with PKCE
+
       const authRes = await request(app)
         .get('/oauth/authorize')
         .query({
           response_type: 'code',
-          client_id: 'pkce_bypass_client',
-          redirect_uri: 'http://localhost:8080/callback',
+          client_id: clientResult.clientId,
+          redirect_uri: clientResult.client.redirect_uris[0],
           scope: 'openid',
           state: 'test',
           code_challenge: pkce.codeChallenge,
           code_challenge_method: 'S256',
         })
         .expect(302);
-      
+
       const code = new URL(authRes.headers.location).searchParams.get('code');
-      
-      // Try to exchange without code_verifier
+
       const bypassRes = await request(app)
         .post('/oauth/token')
         .type('form')
         .send({
           grant_type: 'authorization_code',
           code,
-          redirect_uri: 'http://localhost:8080/callback',
-          client_id: 'pkce_bypass_client',
-          client_secret: 'secret123',
-          // Missing code_verifier!
+          redirect_uri: clientResult.client.redirect_uris[0],
+          client_id: clientResult.clientId,
         })
         .expect(400);
-      
+
       expect(bypassRes.body.error).toBe('invalid_request');
     });
   });

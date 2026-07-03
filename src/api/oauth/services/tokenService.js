@@ -22,7 +22,7 @@ import {
   getKeyId
 } from '../../../utils/oauthCrypto.js';
 import RefreshToken from '../../../models/refreshTokenModel.js';
-import config from '../../../config/index.js';
+import oauthConfig from '../../../config/oauth.config.js';
 import crypto from 'crypto';
 
 // ============================================================================
@@ -56,7 +56,7 @@ const TOKEN_TYPES = {
  * @returns {string}
  */
 function getIssuer() {
-  return config.oauth?.issuer || process.env.OAUTH_ISSUER || 'https://eagle-campus.com';
+  return process.env.OAUTH_ISSUER || oauthConfig.issuer || 'http://localhost:8000';
 }
 
 // ============================================================================
@@ -335,12 +335,14 @@ export async function validateRefreshToken(tokenId, clientId) {
 export async function rotateRefreshToken(oldToken, user, context = {}) {
   // Mark old token as rotated
   await oldToken.markRotated();
-  
+
+  const scope = context.scope || oldToken.scope;
+
   // Create new token in same family
   return generateRefreshToken({
     user,
     clientId: oldToken.client_id,
-    scope: oldToken.scope,
+    scope,
     familyId: oldToken.family_id,
     previousTokenId: oldToken.token_id,
     rotationCount: oldToken.rotation_count + 1,
@@ -436,17 +438,18 @@ export async function buildTokenResponse({
 export async function buildRefreshTokenResponse({
   oldToken,
   user,
+  scope: requestedScope,
   context = {}
 }) {
-  const scope = oldToken.scope;
+  const scope = requestedScope || oldToken.scope;
   const clientId = oldToken.client_id;
   const scopes = scope.split(' ');
-  
+
   // Generate new access token
   const accessTokenResult = generateAccessToken({ user, clientId, scope });
-  
+
   // Rotate refresh token
-  const newRefreshToken = await rotateRefreshToken(oldToken, user, context);
+  const newRefreshToken = await rotateRefreshToken(oldToken, user, { ...context, scope });
   
   // Build response
   const response = {

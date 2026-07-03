@@ -296,24 +296,29 @@ async function handleRefreshTokenGrant(req, res, clientId) {
     });
   }
   
+  let grantedScope = oldToken.scope;
+
   // Validate scope (cannot request more scopes than originally granted)
   if (scope) {
     const originalScopes = oldToken.scope.split(' ');
     const requestedScopes = scope.split(' ');
     const invalidScopes = requestedScopes.filter(s => !originalScopes.includes(s));
-    
+
     if (invalidScopes.length > 0) {
       return res.status(400).json({
         error: TOKEN_ERRORS.INVALID_SCOPE,
         error_description: `Cannot request scopes not in original grant: ${invalidScopes.join(', ')}`
       });
     }
+
+    grantedScope = requestedScopes.join(' ');
   }
-  
+
   // Build token response with rotation
   const tokenResponse = await buildRefreshTokenResponse({
     oldToken,
     user,
+    scope: grantedScope,
     context: {
       ipAddress: req.ip,
       userAgent: req.get('User-Agent')
@@ -361,10 +366,20 @@ export async function revoke(req, res) {
     });
   }
   
+  const RefreshToken = (await import('../../../models/refreshTokenModel.js')).default;
+  const tokenRecord = await RefreshToken.findOne({ token_id: token });
+
+  if (tokenRecord && tokenRecord.client_id !== clientId) {
+    return res.status(400).json({
+      error: TOKEN_ERRORS.INVALID_REQUEST,
+      error_description: 'Token does not belong to this client'
+    });
+  }
+
   // Revoke token (only refresh tokens can be revoked)
   const { revokeRefreshToken } = await import('../services/tokenService.js');
   await revokeRefreshToken(token, 'user_revoked');
-  
+
   // RFC 7009: Always return 200 OK, even if token was invalid
   return res.status(200).send();
 }
@@ -400,11 +415,39 @@ export async function introspect(req, res) {
     });
   }
   
+  const RefreshToken = (await import('../../../models/refreshTokenModel.js')).default;
+
+  const introspectRefreshToken = async () => {
+    const refreshToken = await RefreshToken.findOne({ token_id: token });
+
+    if (!refreshToken || refreshToken.client_id !== clientId) {
+      return null;
+    }
+
+    if (refreshToken.is_revoked || refreshToken.expires_at < new Date()) {
+      return { active: false };
+    }
+
+    return {
+      active: true,
+      scope: refreshToken.scope,
+      client_id: refreshToken.client_id,
+      sub: refreshToken.user_id.toString(),
+      exp: Math.floor(refreshToken.expires_at.getTime() / 1000),
+      token_type: 'refresh_token',
+    };
+  };
+
+  if (token_type_hint === 'refresh_token') {
+    const refreshResult = await introspectRefreshToken();
+    return res.json(refreshResult ?? { active: false });
+  }
+
   // Try to introspect as access token first
   try {
     const { verifyAccessToken } = await import('../services/tokenService.js');
     const payload = verifyAccessToken(token);
-    
+
     return res.json({
       active: true,
       scope: payload.scope,
@@ -413,10 +456,14 @@ export async function introspect(req, res) {
       exp: payload.exp,
       iat: payload.iat,
       iss: payload.iss,
-      token_type: 'Bearer'
+      token_type: 'access_token',
     });
   } catch {
-    // Token is invalid or expired
+    const refreshResult = await introspectRefreshToken();
+    if (refreshResult) {
+      return res.json(refreshResult);
+    }
+
     return res.json({ active: false });
   }
 }

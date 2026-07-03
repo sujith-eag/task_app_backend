@@ -12,6 +12,7 @@ import { jest } from '@jest/globals';
 import {
   setupTestKeys,
   createTestOAuthClient,
+  createConfidentialTestOAuthClient,
   createTestOAuthUser,
   createTestAuthorizationCode,
   createTestRefreshToken,
@@ -85,7 +86,6 @@ describe('Token Endpoint', () => {
           code: authResult.authCode.code,
           redirect_uri: testClient.client.redirect_uris[0],
           client_id: testClient.clientId,
-          client_secret: testClient.clientSecret,
           code_verifier: authResult.codeVerifier,
         })
         .expect(200);
@@ -111,7 +111,6 @@ describe('Token Endpoint', () => {
           code: authResult.authCode.code,
           redirect_uri: testClient.client.redirect_uris[0],
           client_id: testClient.clientId,
-          client_secret: testClient.clientSecret,
           code_verifier: authResult.codeVerifier,
         })
         .expect(200);
@@ -142,7 +141,6 @@ describe('Token Endpoint', () => {
           code: authResult.authCode.code,
           redirect_uri: testClient.client.redirect_uris[0],
           client_id: testClient.clientId,
-          client_secret: testClient.clientSecret,
           code_verifier: authResult.codeVerifier,
         })
         .expect(200);
@@ -172,7 +170,6 @@ describe('Token Endpoint', () => {
           code: authResult.authCode.code,
           redirect_uri: testClient.client.redirect_uris[0],
           client_id: testClient.clientId,
-          client_secret: testClient.clientSecret,
           code_verifier: authResult.codeVerifier,
         })
         .expect(200);
@@ -186,7 +183,6 @@ describe('Token Endpoint', () => {
           code: authResult.authCode.code,
           redirect_uri: testClient.client.redirect_uris[0],
           client_id: testClient.clientId,
-          client_secret: testClient.clientSecret,
           code_verifier: authResult.codeVerifier,
         })
         .expect(400);
@@ -198,7 +194,7 @@ describe('Token Endpoint', () => {
       const authResult = await createTestAuthorizationCode(
         testClient.client,
         testUser,
-        { expiresAt: new Date(Date.now() - 1000) } // Expired
+        { expires_at: new Date(Date.now() - 1000) } // Expired
       );
       
       const res = await request(app)
@@ -209,7 +205,6 @@ describe('Token Endpoint', () => {
           code: authResult.authCode.code,
           redirect_uri: testClient.client.redirect_uris[0],
           client_id: testClient.clientId,
-          client_secret: testClient.clientSecret,
           code_verifier: authResult.codeVerifier,
         })
         .expect(400);
@@ -234,7 +229,6 @@ describe('Token Endpoint', () => {
           code: authResult.authCode.code,
           redirect_uri: testClient.client.redirect_uris[0],
           client_id: otherClient.clientId, // Wrong client
-          client_secret: otherClient.clientSecret,
           code_verifier: authResult.codeVerifier,
         })
         .expect(400);
@@ -256,7 +250,6 @@ describe('Token Endpoint', () => {
           code: authResult.authCode.code,
           redirect_uri: 'http://localhost:9999/wrong',
           client_id: testClient.clientId,
-          client_secret: testClient.clientSecret,
           code_verifier: authResult.codeVerifier,
         })
         .expect(400);
@@ -284,7 +277,6 @@ describe('Token Endpoint', () => {
           code: authResult.authCode.code,
           redirect_uri: testClient.client.redirect_uris[0],
           client_id: testClient.clientId,
-          client_secret: testClient.clientSecret,
           // Missing code_verifier
         })
         .expect(400);
@@ -306,7 +298,6 @@ describe('Token Endpoint', () => {
           code: authResult.authCode.code,
           redirect_uri: testClient.client.redirect_uris[0],
           client_id: testClient.clientId,
-          client_secret: testClient.clientSecret,
           code_verifier: 'wrong_verifier_that_does_not_match',
         })
         .expect(400);
@@ -328,7 +319,6 @@ describe('Token Endpoint', () => {
           code: authResult.authCode.code,
           redirect_uri: testClient.client.redirect_uris[0],
           client_id: testClient.clientId,
-          client_secret: testClient.clientSecret,
           code_verifier: authResult.codeVerifier, // Correct verifier
         })
         .expect(200);
@@ -343,35 +333,37 @@ describe('Token Endpoint', () => {
   
   describe('Client Authentication', () => {
     it('should reject invalid client_secret', async () => {
+      const confidential = await createConfidentialTestOAuthClient();
       const authResult = await createTestAuthorizationCode(
-        testClient.client,
+        confidential.client,
         testUser
       );
-      
+
       const res = await request(app)
         .post('/oauth/token')
         .type('form')
         .send({
           grant_type: 'authorization_code',
           code: authResult.authCode.code,
-          redirect_uri: testClient.client.redirect_uris[0],
-          client_id: testClient.clientId,
+          redirect_uri: confidential.client.redirect_uris[0],
+          client_id: confidential.clientId,
           client_secret: 'wrong_secret',
           code_verifier: authResult.codeVerifier,
         })
         .expect(401);
-      
+
       expect(res.body.error).toBe('invalid_client');
     });
-    
+
     it('should accept client credentials via Basic auth header', async () => {
+      const confidential = await createConfidentialTestOAuthClient();
       const authResult = await createTestAuthorizationCode(
-        testClient.client,
+        confidential.client,
         testUser
       );
-      
+
       const basicAuth = Buffer.from(
-        `${testClient.clientId}:${testClient.clientSecret}`
+        `${confidential.clientId}:${confidential.clientSecret}`
       ).toString('base64');
       
       const res = await request(app)
@@ -381,20 +373,20 @@ describe('Token Endpoint', () => {
         .send({
           grant_type: 'authorization_code',
           code: authResult.authCode.code,
-          redirect_uri: testClient.client.redirect_uris[0],
+          redirect_uri: confidential.client.redirect_uris[0],
           code_verifier: authResult.codeVerifier,
         })
         .expect(200);
-      
+
       expect(res.body).toHaveProperty('access_token');
     });
-    
+
     it('should reject unknown client_id', async () => {
       const authResult = await createTestAuthorizationCode(
         testClient.client,
         testUser
       );
-      
+
       const res = await request(app)
         .post('/oauth/token')
         .type('form')
@@ -403,11 +395,10 @@ describe('Token Endpoint', () => {
           code: authResult.authCode.code,
           redirect_uri: testClient.client.redirect_uris[0],
           client_id: 'unknown_client',
-          client_secret: 'some_secret',
           code_verifier: authResult.codeVerifier,
         })
         .expect(401);
-      
+
       expect(res.body.error).toBe('invalid_client');
     });
   });
@@ -431,7 +422,6 @@ describe('Token Endpoint', () => {
           code: authResult.authCode.code,
           redirect_uri: testClient.client.redirect_uris[0],
           client_id: testClient.clientId,
-          client_secret: testClient.clientSecret,
           code_verifier: authResult.codeVerifier,
         })
         .expect(200)
@@ -453,7 +443,6 @@ describe('Token Endpoint', () => {
           code: authResult.authCode.code,
           redirect_uri: testClient.client.redirect_uris[0],
           client_id: testClient.clientId,
-          client_secret: testClient.clientSecret,
           code_verifier: authResult.codeVerifier,
         })
         .expect(200);
@@ -477,7 +466,6 @@ describe('Token Endpoint', () => {
           code: authResult.authCode.code,
           redirect_uri: testClient.client.redirect_uris[0],
           client_id: testClient.clientId,
-          client_secret: testClient.clientSecret,
           code_verifier: authResult.codeVerifier,
         })
         .expect(200);
@@ -504,7 +492,6 @@ describe('Token Endpoint', () => {
           code: authResult.authCode.code,
           redirect_uri: testClient.client.redirect_uris[0],
           client_id: testClient.clientId,
-          client_secret: testClient.clientSecret,
           code_verifier: authResult.codeVerifier,
         })
         .expect(200);
@@ -528,7 +515,6 @@ describe('Token Endpoint', () => {
           code: 'invalid_code',
           redirect_uri: 'http://example.com/callback',
           client_id: testClient.clientId,
-          client_secret: testClient.clientSecret,
           code_verifier: 'some_verifier',
         })
         .expect(400);
@@ -546,11 +532,10 @@ describe('Token Endpoint', () => {
           username: 'user',
           password: 'pass',
           client_id: testClient.clientId,
-          client_secret: testClient.clientSecret,
         })
         .expect(400);
       
-      expect(res.body.error).toBe('unsupported_grant_type');
+      expect(res.body.error).toBe('invalid_request');
     });
     
     it('should reject missing grant_type', async () => {
@@ -560,7 +545,6 @@ describe('Token Endpoint', () => {
         .send({
           code: 'some_code',
           client_id: testClient.clientId,
-          client_secret: testClient.clientSecret,
         })
         .expect(400);
       

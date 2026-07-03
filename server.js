@@ -17,6 +17,8 @@ import { handleAttendanceConnection } from './src/api/college/attendence.socket.
 import mountRoutes from './src/routes/index.js';
 import errorHandler from './src/api/_common/middleware/error.middleware.js';
 import connectDB from './src/connect/database.js';
+import { validateOAuthConfig } from './src/config/oauth.config.js';
+import { loadPrivateKey } from './src/utils/oauthCrypto.js';
 
 
 // --- Initial Setup ---
@@ -131,6 +133,19 @@ if (process.env.NODE_ENV === 'development') {
 
 
 // --- API Route Mounting ---
+try {
+  validateOAuthConfig();
+  loadPrivateKey();
+  console.log('OAuth: configuration and signing keys OK');
+} catch (err) {
+  console.error('OAuth startup error:', err.message);
+  if (process.env.NODE_ENV === 'production') {
+    console.error('Cannot start without valid OAuth keys in production.');
+    process.exit(1);
+  }
+  console.warn('OAuth: continuing in development — generate keys with: node scripts/generate-oauth-keys.js');
+}
+
 mountRoutes(app);
 
 // --- Error Handling Middleware ---

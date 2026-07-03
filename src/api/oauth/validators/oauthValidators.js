@@ -9,6 +9,14 @@
 
 import { body, query, validationResult } from 'express-validator';
 
+/** URL options allowing localhost in development */
+const uriOptions = {
+  require_protocol: true,
+  protocols: ['http', 'https'],
+  require_valid_protocol: true,
+  require_tld: false,
+};
+
 // ============================================================================
 // Validation Middleware
 // ============================================================================
@@ -50,11 +58,7 @@ export const validateAuthorizeRequest = [
   
   query('redirect_uri')
     .exists().withMessage('redirect_uri is required')
-    .isURL({
-      require_protocol: true,
-      protocols: ['http', 'https'],
-      require_valid_protocol: true
-    }).withMessage('redirect_uri must be a valid URL'),
+    .isURL(uriOptions).withMessage('redirect_uri must be a valid URL'),
   
   query('scope')
     .exists().withMessage('scope is required')
@@ -116,11 +120,7 @@ export const validateAuthCodeGrant = [
   
   body('redirect_uri')
     .exists().withMessage('redirect_uri is required')
-    .isURL({
-      require_protocol: true,
-      protocols: ['http', 'https'],
-      require_valid_protocol: true
-    }).withMessage('redirect_uri must be a valid URL'),
+    .isURL(uriOptions).withMessage('redirect_uri must be a valid URL'),
   
   body('code_verifier')
     .exists().withMessage('code_verifier is required (PKCE mandatory)')
@@ -210,11 +210,7 @@ export const validateClientRegistration = [
     .isArray({ min: 1, max: 10 }).withMessage('redirect_uris must be an array of 1-10 URIs'),
   
   body('redirect_uris.*')
-    .isURL({
-      require_protocol: true,
-      protocols: ['http', 'https'],
-      require_valid_protocol: true
-    }).withMessage('Each redirect_uri must be a valid URL'),
+    .isURL(uriOptions).withMessage('Each redirect_uri must be a valid URL'),
   
   body('scopes')
     .optional()
@@ -227,7 +223,7 @@ export const validateClientRegistration = [
   
   body('logo_uri')
     .optional()
-    .isURL().withMessage('logo_uri must be a valid URL'),
+    .isURL({ ...uriOptions, require_tld: true }).withMessage('logo_uri must be a valid URL'),
   
   handleValidationErrors
 ];
@@ -243,12 +239,57 @@ export const validateConsentApproval = [
   body('approved')
     .exists().withMessage('approved is required')
     .isBoolean().withMessage('approved must be a boolean'),
-  
+
   body('scopes')
     .optional()
     .isArray().withMessage('scopes must be an array'),
-  
-  handleValidationErrors
+
+  body('client_id')
+    .exists().withMessage('client_id is required')
+    .isString().withMessage('client_id must be a string'),
+
+  body('redirect_uri')
+    .exists().withMessage('redirect_uri is required')
+    .isURL(uriOptions).withMessage('redirect_uri must be a valid URL'),
+
+  body('code_challenge')
+    .exists().withMessage('code_challenge is required')
+    .isString().withMessage('code_challenge must be a string')
+    .isLength({ min: 43, max: 128 }).withMessage('Invalid code_challenge length'),
+
+  body('code_challenge_method')
+    .optional()
+    .equals('S256').withMessage('Only code_challenge_method=S256 is supported'),
+
+  body('scope')
+    .optional()
+    .isString().withMessage('scope must be a string'),
+
+  body('state')
+    .optional()
+    .isString().withMessage('state must be a string'),
+
+  body('nonce')
+    .optional()
+    .isString().withMessage('nonce must be a string'),
+
+  handleValidationErrors,
+];
+
+export const validateConsentDenial = [
+  body('client_id')
+    .exists().withMessage('client_id is required')
+    .isString().withMessage('client_id must be a string'),
+
+  body('redirect_uri')
+    .exists().withMessage('redirect_uri is required')
+    .isURL(uriOptions).withMessage('redirect_uri must be a valid URL'),
+
+  body('state')
+    .optional()
+    .isString().withMessage('state must be a string'),
+
+  handleValidationErrors,
 ];
 
 // ============================================================================
@@ -264,5 +305,6 @@ export default {
   validateRevokeRequest,
   validateIntrospectRequest,
   validateClientRegistration,
-  validateConsentApproval
+  validateConsentApproval,
+  validateConsentDenial,
 };

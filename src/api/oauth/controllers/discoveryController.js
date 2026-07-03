@@ -13,7 +13,7 @@
  */
 
 import { generateJWKS } from '../../../utils/oauthCrypto.js';
-import config from '../../../config/index.js';
+import config from '../../../config/oauth.config.js';
 
 // ============================================================================
 // Configuration
@@ -24,7 +24,7 @@ import config from '../../../config/index.js';
  * @returns {string}
  */
 function getIssuer() {
-  return config.oauth?.issuer || process.env.OAUTH_ISSUER || 'https://eagle-campus.com';
+  return process.env.OAUTH_ISSUER || config.issuer || 'http://localhost:8000';
 }
 
 /**
@@ -177,6 +177,7 @@ export async function getOpenIDConfiguration(req, res) {
      * supported by this Token Endpoint.
      */
     token_endpoint_auth_methods_supported: [
+      'none',
       'client_secret_post',
       'client_secret_basic'
     ],

@@ -152,9 +152,9 @@ describe('OAuth Crypto Utilities', () => {
     test('should reject tampered tokens', () => {
       const token = signJWT(testPayload);
       const parts = token.split('.');
-      parts[1] = parts[1].replace('a', 'b'); // Tamper with payload
+      parts[2] = 'invalidsignature';
       const tamperedToken = parts.join('.');
-      
+
       expect(() => verifyJWT(tamperedToken)).toThrow();
     });
 

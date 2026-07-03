@@ -1,6 +1,8 @@
 node_modules
 docs
-emp
 .env
 context.txt
 .gitignore
+# OAuth keys
+keys/
+.cursorignore

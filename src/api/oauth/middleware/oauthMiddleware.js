@@ -8,6 +8,8 @@
 
 import { verifyAccessToken } from '../services/tokenService.js';
 import User from '../../../models/userModel.js';
+import asyncHandler from 'express-async-handler';
+import jwt from 'jsonwebtoken';
 
 // ============================================================================
 // Bearer Token Authentication
@@ -291,6 +293,37 @@ export function oauthCors(req, res, next) {
 }
 
 // ============================================================================
+// Optional session auth (OAuth authorize — redirect instead of 401)
+// ============================================================================
+
+/**
+ * Attempt cookie/session authentication without rejecting unauthenticated requests.
+ * Used by GET /oauth/authorize so external clients can redirect browsers here.
+ */
+export const tryAuthenticate = asyncHandler(async (req, res, next) => {
+  let token;
+  if (req.cookies?.jwt) token = req.cookies.jwt;
+  if (!token && req.headers.authorization?.startsWith('Bearer ')) {
+    token = req.headers.authorization.split(' ')[1];
+  }
+  if (!token) return next();
+
+  try {
+    const decoded = jwt.verify(token, process.env.JWT_SECRET);
+    const user = await User.findById(decoded.id).select('-password');
+    if (!user) return next();
+    if (user.passwordChangedAt && decoded.iat * 1000 < user.passwordChangedAt.getTime()) return next();
+    if (!decoded?.jti) return next();
+    const hasSession = (user.sessions || []).some((s) => s.tokenId === decoded.jti);
+    if (!hasSession) return next();
+    req.user = user;
+  } catch {
+    // Continue without user — authorize will redirect to login
+  }
+  next();
+});
+
+// ============================================================================
 // Export
 // ============================================================================
 
@@ -299,5 +332,6 @@ export default {
   requireScope,
   authenticateClient,
   rateLimit,
-  oauthCors
+  oauthCors,
+  tryAuthenticate,
 };

@@ -29,14 +29,18 @@ import {
   rotateClientSecret,
   getClientPublicInfo,
   getClientForOwner,
+  getClientById,
   listPendingClients,
+  listAllClients,
   listOwnerClients,
   updateClient,
   deleteClient,
-  getOAuthStats
+  getOAuthStats,
+  formatClientForApi,
 } from '../services/clientService.js';
 import { revokeAllClientConsents, listUserConsents, revokeConsent } from '../services/consentService.js';
 import RefreshToken from '../../../models/refreshTokenModel.js';
+import OAuthClient from '../../../models/oauthClientModel.js';
 
 // ============================================================================
 // User Client Management
@@ -88,15 +92,11 @@ export async function register(req, res) {
     return res.status(201).json({
       message: 'Client registered successfully. Awaiting admin approval.',
       client_id: result.clientId,
-      client_secret: result.clientSecret,
       status: result.client.status,
       name: result.client.client_name,
       redirect_uris: result.client.redirect_uris,
-      scopes: result.client.scopes,
-      created_at: result.client.created_at,
-      
-      // Security reminder
-      _warning: 'Store the client_secret securely. It will not be shown again.'
+      requested_scopes: result.client.requested_scopes,
+      created_at: result.client.createdAt,
     });
     
   } catch (error) {
@@ -132,19 +132,8 @@ export async function listOwn(req, res) {
   
   try {
     const clients = await listOwnerClients(user._id);
-    
-    return res.json({
-      clients: clients.map(client => ({
-        client_id: client.client_id,
-        name: client.name,
-        description: client.description,
-        status: client.status,
-        redirect_uris: client.redirect_uris,
-        scopes: client.scopes,
-        created_at: client.created_at,
-        approved_at: client.approved_at
-      }))
-    });
+
+    return res.json({ clients });
     
   } catch (error) {
     console.error('List clients error:', error);
@@ -171,15 +160,29 @@ export async function getOne(req, res) {
   }
   
   try {
-    const client = await getClientForOwner(clientId, user._id);
-    
+    const isAdmin = user.roles?.includes('admin');
+    let client;
+
+    if (isAdmin) {
+      client = await getClientById(clientId);
+    } else {
+      const existing = await OAuthClient.findOne({ client_id: clientId });
+      if (existing && existing.requested_by.toString() !== user._id.toString()) {
+        return res.status(403).json({
+          error: 'forbidden',
+          error_description: 'Not authorized to view this client',
+        });
+      }
+      client = await getClientForOwner(clientId, user._id);
+    }
+
     if (!client) {
       return res.status(404).json({
         error: 'not_found',
         error_description: 'Client not found'
       });
     }
-    
+
     return res.json({ client });
     
   } catch (error) {
@@ -296,14 +299,15 @@ export async function remove(req, res) {
     const isAdmin = user.roles?.includes('admin');
     
     const result = await deleteClient(clientId, user._id.toString(), isAdmin);
-    
+
     if (!result.success) {
-      return res.status(404).json({
-        error: 'not_found',
+      const status = result.error.includes('admin') ? 403 : 404;
+      return res.status(status).json({
+        error: status === 403 ? 'forbidden' : 'not_found',
         error_description: result.error
       });
     }
-    
+
     // Revoke all tokens and consents for this client
     await Promise.all([
       RefreshToken.revokeAllClientTokens(clientId, 'client_deleted'),
@@ -333,25 +337,38 @@ export async function remove(req, res) {
  */
 export async function listPending(req, res) {
   try {
-    const clients = await listPendingClients();
-    
-    return res.json({
-      clients: clients.map(client => ({
-        client_id: client.client_id,
-        name: client.name,
-        description: client.description,
-        owner: client.owner,
-        redirect_uris: client.redirect_uris,
-        scopes: client.scopes,
-        created_at: client.created_at
-      }))
-    });
-    
+    const page = parseInt(req.query.page, 10) || 1;
+    const limit = parseInt(req.query.limit, 10) || 20;
+    const result = await listPendingClients({ page, limit });
+
+    return res.json(result);
   } catch (error) {
     console.error('List pending clients error:', error);
     return res.status(500).json({
       error: 'server_error',
-      error_description: 'Failed to list pending clients'
+      error_description: 'Failed to list pending clients',
+    });
+  }
+}
+
+/**
+ * List all clients (admin)
+ * GET /oauth/admin/clients
+ */
+export async function listAll(req, res) {
+  try {
+    const page = parseInt(req.query.page, 10) || 1;
+    const limit = parseInt(req.query.limit, 10) || 20;
+    const { status, search } = req.query;
+
+    const result = await listAllClients({ page, limit, status, search });
+
+    return res.json(result);
+  } catch (error) {
+    console.error('List all clients error:', error);
+    return res.status(500).json({
+      error: 'server_error',
+      error_description: 'Failed to list clients',
     });
   }
 }
@@ -362,11 +379,11 @@ export async function listPending(req, res) {
  */
 export async function approve(req, res) {
   const { clientId } = req.params;
-  const { notes } = req.body;
+  const { notes, allowed_scopes: allowedScopes } = req.body;
   const admin = req.user;
-  
+
   try {
-    const result = await approveClient(clientId, admin._id, notes);
+    const result = await approveClient(clientId, admin._id, { notes, allowedScopes });
     
     if (!result.success) {
       return res.status(400).json({
@@ -378,7 +395,8 @@ export async function approve(req, res) {
     return res.json({
       message: 'Client approved successfully',
       client_id: result.client.client_id,
-      status: result.client.status
+      status: result.client.status,
+      allowed_scopes: result.client.allowed_scopes,
     });
     
   } catch (error) {
@@ -398,7 +416,14 @@ export async function reject(req, res) {
   const { clientId } = req.params;
   const { reason } = req.body;
   const admin = req.user;
-  
+
+  if (!reason || !reason.trim()) {
+    return res.status(400).json({
+      error: 'bad_request',
+      error_description: 'Rejection reason is required',
+    });
+  }
+
   try {
     const result = await rejectClient(clientId, admin._id, reason);
     
@@ -623,6 +648,7 @@ export default {
   rotateSecret,
   remove,
   listPending,
+  listAll,
   approve,
   reject,
   suspend,

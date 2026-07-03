@@ -337,13 +337,22 @@ oauthClientSchema.methods.isValidRedirectUri = function(uri) {
  */
 oauthClientSchema.methods.verifySecret = async function(secret) {
   if (!this.client_secret_hash) {
-    // Public clients don't have secrets
     return false;
   }
-  
-  // Use bcrypt to compare - need to import at top of file
+
   const bcrypt = await import('bcryptjs');
-  return bcrypt.compare(secret, this.client_secret_hash);
+  return bcrypt.default.compare(secret, this.client_secret_hash);
+};
+
+/**
+ * Hash and store a new client secret (confidential clients)
+ * @param {string} secret - Plain text secret
+ */
+oauthClientSchema.methods.setSecret = async function(secret) {
+  const bcrypt = await import('bcryptjs');
+  this.client_secret_hash = await bcrypt.default.hash(secret, 10);
+  this.client_type = 'confidential';
+  await this.save();
 };
 
 /**

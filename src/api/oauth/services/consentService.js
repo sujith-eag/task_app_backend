@@ -108,10 +108,9 @@ export function getConsentUIData(clientId, requestedScopes, client) {
   return {
     client: {
       id: clientId,
-      name: client.name,
+      name: client.client_name,
       description: client.description,
       logo_uri: client.logo_uri,
-      is_first_party: client.is_first_party
     },
     scopes: scopeInfo,
     requestedScopes
@@ -210,7 +209,7 @@ export async function listUserConsents(userId) {
   // Get client details for each consent
   const clientIds = consents.map(c => c.client_id);
   const clients = await OAuthClient.find({ client_id: { $in: clientIds } })
-    .select('client_id client_name logo_uri client_uri')
+    .select('client_id client_name logo_uri homepage_url')
     .lean();
   
   // Create a map for quick lookup
@@ -225,7 +224,7 @@ export async function listUserConsents(userId) {
       client_id: consent.client_id,
       client_name: client.client_name || 'Unknown Application',
       logo_uri: client.logo_uri,
-      client_uri: client.client_uri,
+      client_uri: client.homepage_url,
       granted_scopes: consent.granted_scopes,
       first_granted_at: consent.first_granted_at,
       last_updated_at: consent.last_updated_at

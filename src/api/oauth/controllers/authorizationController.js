@@ -35,6 +35,15 @@ const OAUTH_ERRORS = {
   TEMPORARILY_UNAVAILABLE: 'temporarily_unavailable'
 };
 
+function getFrontendUrl() {
+  return (process.env.FRONTEND_URL || 'http://localhost:5173').replace(/\/$/, '');
+}
+
+function buildFrontendAuthorizeUrl(query) {
+  const params = new URLSearchParams(query);
+  return `${getFrontendUrl()}/oauth/authorize?${params.toString()}`;
+}
+
 // ============================================================================
 // Request Validation
 // ============================================================================
@@ -226,21 +235,17 @@ export async function authorize(req, res) {
   // Step 4: Get authenticated user (assumed from auth middleware)
   const user = req.user;
   if (!user) {
-    // Should not happen if auth middleware is properly configured
-    // But handle it gracefully
-    // In a real implementation, redirect to login with return URL
-    return res.status(401).json({
-      error: OAUTH_ERRORS.ACCESS_DENIED,
-      error_description: 'User not authenticated'
-    });
+    const returnPath = `/oauth/authorize?${new URLSearchParams(req.query).toString()}`;
+    return res.redirect(
+      `${getFrontendUrl()}/login?returnUrl=${encodeURIComponent(returnPath)}`
+    );
   }
   
   // Step 5: Check consent
   const consentCheck = await checkConsentNeeded(
     user._id,
     client_id,
-    scopeValidation.grantedScopes,
-    client.is_first_party
+    scopeValidation.grantedScopes
   );
   
   // Handle prompt=none (silent auth)
@@ -252,28 +257,9 @@ export async function authorize(req, res) {
     }
   }
   
-  // Step 6: If consent needed, render consent page
+  // Step 6: If consent needed, return data for SPA consent page
   if (consentCheck.needsConsent) {
-    // Store authorization request in session for consent callback
-    req.session = req.session || {};
-    req.session.pendingAuth = {
-      client_id,
-      redirect_uri,
-      scope: scopeValidation.grantedScopes.join(' '),
-      state,
-      code_challenge,
-      code_challenge_method,
-      nonce,
-      requested_at: Date.now()
-    };
-    
-    // Return consent data (frontend will render consent UI)
-    const consentData = getConsentUIData(client_id, scopeValidation.grantedScopes, client);
-    
-    return res.status(200).json({
-      requires_consent: true,
-      consent_data: consentData
-    });
+    return res.redirect(buildFrontendAuthorizeUrl(req.query));
   }
   
   // Step 7: Generate authorization code
@@ -303,62 +289,58 @@ export async function authorize(req, res) {
 }
 
 /**
- * Consent Approval Endpoint
- * POST /oauth/authorize/consent
- * 
- * Called after user approves consent.
- * Generates authorization code and redirects.
+ * Resolve authorization params from session (legacy) or request body (SPA)
  */
-export async function approveConsent(req, res) {
-  const { approved, scopes } = req.body;
-  
-  // Get pending authorization from session
-  const pendingAuth = req.session?.pendingAuth;
-  if (!pendingAuth) {
-    return res.status(400).json({
-      error: OAUTH_ERRORS.INVALID_REQUEST,
-      error_description: 'No pending authorization request'
-    });
+function resolveAuthParams(req) {
+  const fromSession = req.session?.pendingAuth;
+  const fromBody = req.body?.client_id ? req.body : null;
+
+  if (fromBody) {
+    return {
+      client_id: fromBody.client_id,
+      redirect_uri: fromBody.redirect_uri,
+      scope: fromBody.scope || (Array.isArray(fromBody.scopes) ? fromBody.scopes.join(' ') : undefined),
+      state: fromBody.state,
+      code_challenge: fromBody.code_challenge,
+      code_challenge_method: fromBody.code_challenge_method || 'S256',
+      nonce: fromBody.nonce,
+      scopes: fromBody.scopes,
+    };
   }
-  
+
+  return fromSession || null;
+}
+
+/**
+ * Issue authorization code after consent approval
+ */
+async function issueAuthorizationCode(req, res, params, grantedScopes) {
   const {
     client_id,
     redirect_uri,
     state,
     code_challenge,
     code_challenge_method,
-    nonce
-  } = pendingAuth;
-  
-  // Clear pending auth
-  delete req.session.pendingAuth;
-  
-  // If user denied consent
-  if (!approved) {
-    return res.redirect(
-      buildErrorRedirect(redirect_uri, OAUTH_ERRORS.ACCESS_DENIED, 'User denied consent', state)
-    );
-  }
-  
+    nonce,
+  } = params;
+
   const user = req.user;
   if (!user) {
     return res.status(401).json({
       error: OAUTH_ERRORS.ACCESS_DENIED,
-      error_description: 'User not authenticated'
+      error_description: 'User not authenticated',
     });
   }
-  
-  // Record consent
+
   const { grantConsent } = await import('../services/consentService.js');
   await grantConsent({
     userId: user._id,
     clientId: client_id,
-    scopes: scopes || pendingAuth.scope.split(' '),
+    scopes: grantedScopes,
     ipAddress: req.ip,
-    userAgent: req.get('User-Agent')
+    userAgent: req.get('User-Agent'),
   });
-  
-  // Generate authorization code
+
   try {
     const authCode = await AuthorizationCode.createCode({
       userId: user._id,
@@ -366,48 +348,111 @@ export async function approveConsent(req, res) {
       redirectUri: redirect_uri,
       codeChallenge: code_challenge,
       codeChallengeMethod: code_challenge_method,
-      scope: scopes ? scopes.join(' ') : pendingAuth.scope,
+      scope: grantedScopes.join(' '),
       state,
       nonce,
       requestIp: req.ip,
-      requestUserAgent: req.get('User-Agent')
+      requestUserAgent: req.get('User-Agent'),
     });
-    
-    return res.redirect(buildSuccessRedirect(redirect_uri, authCode.code, state));
-    
+
+    if (req.session?.pendingAuth) {
+      delete req.session.pendingAuth;
+    }
+
+    return res.json({
+      redirect_uri,
+      code: authCode.code,
+      state: state || null,
+    });
   } catch (error) {
     console.error('Failed to create authorization code:', error);
-    return res.redirect(
-      buildErrorRedirect(redirect_uri, OAUTH_ERRORS.SERVER_ERROR, 'Failed to generate authorization code', state)
-    );
+    return res.status(500).json({
+      error: OAUTH_ERRORS.SERVER_ERROR,
+      error_description: 'Failed to generate authorization code',
+    });
   }
+}
+
+/**
+ * Consent Approval Endpoint
+ * POST /oauth/authorize/consent
+ *
+ * Stateless SPA flow: full OAuth params in body, JSON response with code.
+ */
+export async function approveConsent(req, res) {
+  const { approved, scopes } = req.body;
+  const authParams = resolveAuthParams(req);
+
+  if (!authParams) {
+    return res.status(400).json({
+      error: OAUTH_ERRORS.INVALID_REQUEST,
+      error_description: 'No authorization request parameters provided',
+    });
+  }
+
+  const {
+    client_id,
+    redirect_uri,
+    state,
+    scope,
+  } = authParams;
+
+  if (!approved) {
+    return res.json({
+      redirect_uri,
+      error: OAUTH_ERRORS.ACCESS_DENIED,
+      error_description: 'User denied consent',
+      state: state || null,
+    });
+  }
+
+  const clientValidation = await validateRedirectUri(client_id, redirect_uri);
+  if (!clientValidation.isValid) {
+    return res.status(400).json({
+      error: OAUTH_ERRORS.INVALID_REQUEST,
+      error_description: clientValidation.error,
+    });
+  }
+
+  const grantedScopes = scopes || scope?.split(' ') || authParams.scopes || ['openid'];
+
+  const scopeValidation = validateScopes(clientValidation.client, grantedScopes);
+  if (!scopeValidation.isValid) {
+    return res.status(400).json({
+      error: OAUTH_ERRORS.INVALID_SCOPE,
+      error_description: `Unsupported scopes: ${scopeValidation.deniedScopes.join(', ')}`,
+    });
+  }
+
+  return issueAuthorizationCode(req, res, authParams, scopeValidation.grantedScopes);
 }
 
 /**
  * Consent Denial Endpoint
  * POST /oauth/authorize/deny
- * 
- * Called when user denies consent.
- * Redirects with access_denied error.
  */
 export async function denyConsent(req, res) {
-  const pendingAuth = req.session?.pendingAuth;
-  
-  if (!pendingAuth) {
+  const authParams = resolveAuthParams(req);
+
+  if (!authParams) {
     return res.status(400).json({
       error: OAUTH_ERRORS.INVALID_REQUEST,
-      error_description: 'No pending authorization request'
+      error_description: 'No authorization request parameters provided',
     });
   }
-  
-  const { redirect_uri, state } = pendingAuth;
-  
-  // Clear pending auth
-  delete req.session.pendingAuth;
-  
-  return res.redirect(
-    buildErrorRedirect(redirect_uri, OAUTH_ERRORS.ACCESS_DENIED, 'User denied consent', state)
-  );
+
+  const { redirect_uri, state } = authParams;
+
+  if (req.session?.pendingAuth) {
+    delete req.session.pendingAuth;
+  }
+
+  return res.json({
+    redirect_uri,
+    error: OAUTH_ERRORS.ACCESS_DENIED,
+    error_description: 'User denied the authorization request',
+    state: state || null,
+  });
 }
 
 // ============================================================================
@@ -466,11 +511,9 @@ export async function validateRequest(req, res) {
     client: {
       client_id: client.client_id,
       client_name: client.client_name,
-      client_uri: client.client_uri,
+      name: client.client_name,
+      client_uri: client.homepage_url,
       logo_uri: client.logo_uri,
-      policy_uri: client.policy_uri,
-      tos_uri: client.tos_uri,
-      is_first_party: client.is_first_party || false
     },
     scopes: scopeValidation.grantedScopes
   });

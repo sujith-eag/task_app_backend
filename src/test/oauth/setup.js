@@ -8,6 +8,7 @@
 
 import crypto from 'crypto';
 import mongoose from 'mongoose';
+import bcrypt from 'bcryptjs';
 import OAuthClient from '../../models/oauthClientModel.js';
 import RefreshToken from '../../models/refreshTokenModel.js';
 import AuthorizationCode from '../../models/authorizationCodeModel.js';
@@ -57,33 +58,32 @@ export const setupTestKeys = () => {
  * @returns {Promise<Object>} Created client with plain secret
  */
 export const createTestOAuthClient = async (overrides = {}) => {
+  if (overrides.name) {
+    overrides.client_name = overrides.name;
+    delete overrides.name;
+  }
+
   const clientId = generateClientId();
   const clientSecret = generateClientSecret();
-  
-  // Hash the secret for storage
-  const secretHash = crypto
-    .createHash('sha256')
-    .update(clientSecret)
-    .digest('hex');
-  
+  const secretHash = await bcrypt.hash(clientSecret, 4);
+
   const defaultData = {
     client_id: clientId,
     client_secret_hash: secretHash,
     client_name: `Test App ${Date.now()}`,
     description: 'Test application for OAuth testing',
     redirect_uris: ['http://localhost:3001/callback'],
-    scopes: ['openid', 'profile', 'email'],
-    application_type: 'web',
+    requested_scopes: ['openid', 'profile', 'email', 'offline_access'],
+    allowed_scopes: ['openid', 'profile', 'email', 'offline_access'],
+    client_type: 'public',
     status: 'approved',
-    contacts: ['test@example.com'],
     requested_by: new mongoose.Types.ObjectId(),
     reviewed_by: new mongoose.Types.ObjectId(),
-    approvedAt: new Date(),
+    reviewed_at: new Date(),
   };
-  
+
   const client = await OAuthClient.create({ ...defaultData, ...overrides });
-  
-  // Return client with plain secret for testing
+
   return {
     client,
     clientId,
@@ -108,7 +108,6 @@ export const createPendingOAuthClient = async (overrides = {}) => {
  */
 export const createNativeOAuthClient = async (overrides = {}) => {
   return createTestOAuthClient({
-    application_type: 'native',
     redirect_uris: ['com.testapp://callback', 'http://localhost:8080/callback'],
     ...overrides,
   });
@@ -148,7 +147,7 @@ export const createTestAuthorizationCode = async (client, user, overrides = {}) 
     client_id: client.client_id,
     user_id: user._id,
     redirect_uri: client.redirect_uris[0],
-    scope: 'openid profile',
+    scope: 'openid profile offline_access',
     code_challenge: pkce.codeChallenge,
     code_challenge_method: 'S256',
     expires_at: new Date(Date.now() + 10 * 60 * 1000), // 10 minutes
@@ -172,11 +171,28 @@ export const createTestAuthorizationCode = async (client, user, overrides = {}) 
  */
 export const createTestRefreshToken = async (client, user, overrides = {}) => {
   const token = generateRandomToken(32);
-  const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
-  const familyId = generateRandomToken(16);
-  
+  const familyId = overrides.family_id || overrides.familyId || generateRandomToken(16);
+
+  const normalized = { ...overrides };
+  if (normalized.isRevoked !== undefined) {
+    normalized.is_revoked = normalized.isRevoked;
+    delete normalized.isRevoked;
+  }
+  if (normalized.expiresAt !== undefined) {
+    normalized.expires_at = normalized.expiresAt;
+    delete normalized.expiresAt;
+  }
+  if (normalized.familyId !== undefined) {
+    normalized.family_id = normalized.familyId;
+    delete normalized.familyId;
+  }
+  if (normalized.generation !== undefined) {
+    normalized.rotation_count = normalized.generation;
+    delete normalized.generation;
+  }
+
   const defaultData = {
-    token_id: tokenHash,
+    token_id: token,
     family_id: familyId,
     client_id: client.client_id,
     user_id: user._id,
@@ -185,8 +201,8 @@ export const createTestRefreshToken = async (client, user, overrides = {}) => {
     is_revoked: false,
     rotation_count: 1,
   };
-  
-  const refreshToken = await RefreshToken.create({ ...defaultData, ...overrides });
+
+  const refreshToken = await RefreshToken.create({ ...defaultData, ...normalized });
   
   return {
     refreshToken,
@@ -223,16 +239,18 @@ export const createTestConsent = async (client, user, overrides = {}) => {
 export const generateTestAccessToken = async (client, user, scopes = ['openid', 'profile']) => {
   setupTestKeys(); // Ensure keys are available
   
+  const now = Math.floor(Date.now() / 1000);
   const payload = {
     sub: user._id.toString(),
     iss: process.env.OAUTH_ISSUER || 'http://localhost:3000',
-    exp: Math.floor(Date.now() / 1000) + (15 * 60), // 15 minutes from now
+    exp: now + (15 * 60),
+    iat: now,
     client_id: client.client_id,
     scope: scopes.join(' '),
     token_type: 'access_token',
   };
-  
-  const token = signJWT(payload, '15m');
+
+  const token = signJWT(payload);
   return token;
 };
 
@@ -325,29 +343,39 @@ export const buildAuthorizationUrl = (client, pkce, overrides = {}) => {
 };
 
 /**
- * Build token request body
+ * Build authorization code token request for public clients (PKCE only)
  */
-export const buildTokenRequestBody = (authResult, client, codeVerifier) => {
+export const buildTokenRequestBody = (authResult, clientResult, codeVerifier) => {
+  const client = clientResult.client || clientResult;
   return {
     grant_type: 'authorization_code',
     code: authResult.authCode.code,
     redirect_uri: client.redirect_uris[0],
-    client_id: client.clientId,
-    client_secret: client.clientSecret,
-    code_verifier: codeVerifier,
+    client_id: client.client_id,
+    code_verifier: codeVerifier || authResult.codeVerifier,
   };
 };
 
 /**
- * Build refresh token request body
+ * Build refresh token request for public clients
  */
-export const buildRefreshRequestBody = (refreshToken, client) => {
+export const buildRefreshRequestBody = (refreshToken, clientResult) => {
+  const client = clientResult.client || clientResult;
   return {
     grant_type: 'refresh_token',
     refresh_token: refreshToken,
-    client_id: client.clientId,
-    client_secret: client.clientSecret,
+    client_id: client.client_id,
   };
+};
+
+/**
+ * Create a confidential client (requires client_secret at token endpoint)
+ */
+export const createConfidentialTestOAuthClient = async (overrides = {}) => {
+  return createTestOAuthClient({
+    client_type: 'confidential',
+    ...overrides,
+  });
 };
 
 export default {
@@ -364,6 +392,7 @@ export default {
   createTestOAuthUser,
   cleanupOAuthData,
   buildAuthorizationUrl,
+  createConfidentialTestOAuthClient,
   buildTokenRequestBody,
   buildRefreshRequestBody,
 };
